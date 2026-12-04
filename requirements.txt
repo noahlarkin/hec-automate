@@ -1,0 +1,5 @@
+# Needed to run the tool from source
+pywin32
+
+# Needed only to build HEC-AUTOMATE.exe 
+pyinstaller

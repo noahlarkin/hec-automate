@@ -1,28 +1,23 @@
-import os
+from hec_1Dsteady_pipeline.project_files import file_number
+from hec_1Dsteady_pipeline.settings import MAX_FILE_NUMBER
 
 
-def calc_available_slots(base_geom_path):
+def calc_available_slots(base_geom_path, base_plan_path):
     """
-    Returns (available_slots, base_geom_number). available_slots is how
-    many more geometry/plan file numbers are free in a batch before
-    hitting HEC-RAS's 99-file cap, given the base geometry's own number.
+    Returns (available_slots, highest_base_number). Every scenario needs
+    one new geometry number AND one new plan number, each numbered after
+    its base file and capped at 99 -- so the limit comes from whichever
+    base file has the higher number.
     """
-    base_geom_ext = os.path.splitext(base_geom_path)[1]
-    base_geom_number = int(base_geom_ext.lstrip('.g'))
-    available_slots = 99 - base_geom_number
-    return available_slots, base_geom_number
+    highest = max(file_number(base_geom_path), file_number(base_plan_path))
+    return MAX_FILE_NUMBER - highest, highest
 
 
 def make_batches(reach_specs, available_slots):
     """
     Packs reaches into batches so each batch's TOTAL scenario count
     (sed_depths x n_values, summed across every reach in that batch)
-    stays within available_slots -- each scenario needs its own
-    geometry/plan file number, capped at 99 per project.
-
-    Scenario count now varies per reach (sediment depth count is 1-6,
-    no longer a fixed constant), so batches are packed by actual
-    scenario count rather than a fixed number of reaches per batch.
+    stays within available_slots.
     """
     batches = []
     current_batch = []

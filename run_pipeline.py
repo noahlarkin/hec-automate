@@ -1,343 +1,468 @@
-import os
-import sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
-print(f"DEBUG: sys.argv = {sys.argv}")
+"""
+HEC-AUTOMATE pipeline: builds scenario geometry/plan files, computes them
+in HEC-RAS through its COM interface, and writes combined results CSVs.
+
+Normally started by the GUI (app.py / HEC-AUTOMATE.exe) as a separate
+process, so a run can be stopped without freezing the window:
+
+    HEC-AUTOMATE.exe --pipeline --run-name NAME --project-folder DIR
+                     --hecspecs FILE.csv [--output DIR] [--stop-file FILE]
+
+It can also be run directly during development:
+
+    python run_pipeline.py --run-name NAME --project-folder DIR --hecspecs FILE.csv
+"""
+import argparse
 import csv
 import itertools
-import win32com.client
-import config
-from hec_1Dsteady_pipeline.io_loaders import load_creek_locations, load_reach_specs
-from hec_1Dsteady_pipeline.flow_parser import parse_flow_profiles, sanitize_for_filename
+import os
+import sys
+import time
+import traceback
+
+_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+from hec_1Dsteady_pipeline import settings
 from hec_1Dsteady_pipeline.batching import calc_available_slots, make_batches
+from hec_1Dsteady_pipeline.com_extract import FIELDNAMES, extract_and_write_scenario_table
+from hec_1Dsteady_pipeline.flow_parser import parse_flow_profiles, sanitize_for_filename
 from hec_1Dsteady_pipeline.folder_setup import setup_batch_folder
-from hec_1Dsteady_pipeline.geometry_editor import modify_geometry_scenario, set_geom_title
-from hec_1Dsteady_pipeline.prj_editor import (
-    register_geometry_in_prj, register_plan_in_prj,
-    set_current_plan_in_prj
-)
+from hec_1Dsteady_pipeline.geometry_editor import modify_geometry_scenario
+from hec_1Dsteady_pipeline.hecspecs import load_reach_specs, scenario_title
 from hec_1Dsteady_pipeline.plan_editor import (
-    create_plan_file, get_scenario_plans,
-    filter_scenario_plans, get_existing_scenario_titles,
-    find_unexpected_scenario_titles
+    create_plan_file, find_unexpected_scenario_titles,
+    get_existing_geometry_titles, get_scenario_plans,
 )
-from hec_1Dsteady_pipeline.com_extract import extract_and_write_scenario_table
-from hec_1Dsteady_pipeline.archiving import prompt_run_name, confirm
+from hec_1Dsteady_pipeline.prj_editor import (
+    register_geometry_in_prj, register_plan_in_prj, set_current_plan_in_prj,
+)
+from hec_1Dsteady_pipeline.project_files import detect_project_files, read_key
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_STOPPED = 2
 
 
-def main(run_name=None, skip_confirm=False, destination=None):
-    if run_name is None:
-        run_name = prompt_run_name()
+class StopRequested(Exception):
+    """The user pressed Stop in the GUI."""
 
-    if not os.path.exists(config.MODEL_PATH_CSV) or not os.path.exists(config.BATCH_SPECS_CSV):
-        print("\nERROR: Input CSVs not found in data/input/.")
-        if not skip_confirm:
-            input("\nPress Enter to close this window.")
-        return
 
-    creek_locations = load_creek_locations(config.MODEL_PATH_CSV)
-    reach_specs = load_reach_specs(config.BATCH_SPECS_CSV)
+def _stop_requested(stop_file):
+    return bool(stop_file) and os.path.exists(stop_file)
 
-    print(f"\n  CreekLocations_input.csv: {len(creek_locations)} project(s) found")
-    print(f"  HECSPECS_input.csv      : {len(reach_specs)} reaches found")
 
-    if not reach_specs or not creek_locations:
-        print("\nERROR: One or both input CSVs are empty. Please fill them out and try again.")
-        if not skip_confirm:
-            input("\nPress Enter to close this window.")
-        return
+def _interpret_compute_result(result):
+    """
+    Compute_CurrentPlan(nmsg, msgs, blocking) comes back from pywin32 as
+    (success, nmsg, messages). Returns (success, [message, ...]).
+    """
+    if isinstance(result, tuple):
+        success = bool(result[0]) if result else False
+        messages = result[2] if len(result) > 2 and result[2] else ()
+    else:
+        success = bool(result)
+        messages = ()
+    if isinstance(messages, str):
+        messages = [messages]
+    return success, [str(m).strip() for m in messages if str(m).strip()]
 
-    if not skip_confirm:
-        if not confirm("\nProceed with this run?"):
-            print("Cancelled. Your input files were left untouched.")
-            input("\nPress Enter to close this window.")
-            return
 
-    first_creek = list(creek_locations.values())[0]
-    available_slots, base_geom_number = calc_available_slots(first_creek['base_geom_path'])
-    batches = make_batches(reach_specs, available_slots)
+def _write_results_csv(path, fieldnames, rows):
+    """
+    Writes the combined CSV. If the file is open in Excel (locked), writes
+    a timestamped copy next to it instead of losing the results.
+    """
+    try:
+        with open(path, 'w', newline='', encoding='utf-8-sig') as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
+            writer.writeheader()
+            writer.writerows(rows)
+        return path
+    except PermissionError:
+        stem, ext = os.path.splitext(path)
+        alt_path = f"{stem}_{time.strftime('%Y%m%d_%H%M%S')}{ext}"
+        print(f"WARNING: {os.path.basename(path)} is open in another program (Excel?). "
+              f"Writing to {os.path.basename(alt_path)} instead.")
+        with open(alt_path, 'w', newline='', encoding='utf-8-sig') as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction='ignore')
+            writer.writeheader()
+            writer.writerows(rows)
+        return alt_path
 
-    print(f"\nBase geometry number: {base_geom_number}")
-    print(f"Available geometry/plan slots per batch: {available_slots}")
-    print(f"Total batches: {len(batches)}")
-    for i, batch in enumerate(batches):
-        reach_names = [r['mg_reach_name'] for r in batch]
-        batch_scenario_count = sum(len(r['sed_depths']) * len(r['n_values']) for r in batch)
-        print(f"  Batch {i+1}: {reach_names} ({batch_scenario_count} scenarios)")
 
-    reach_order = {r['mg_reach_name']: idx for idx, r in enumerate(reach_specs)}
+def build_scenarios(batches, project, output_dir, stop_file):
+    """
+    PHASE 1: create each Batch folder and its scenario geometry/plan files.
+    Already-built scenarios (from an earlier, interrupted run into the
+    same output folder) are reused. Returns (scenario_metadata,
+    titles_by_batch_dir).
+    """
+    reach_order = {}
+    for batch in batches:
+        for reach in batch:
+            reach_order[reach['mg_reach_name']] = len(reach_order)
+
     scenario_metadata = {}
-
-    prj_path = first_creek['prj_path']
-    base_geom_path = first_creek['base_geom_path']
-    base_flow_path = first_creek['base_flow_path']
-    base_plan_path = first_creek['base_plan_path']
-    project_dir = os.path.dirname(prj_path)
-
-    output_dir = destination if destination else project_dir
-    os.makedirs(output_dir, exist_ok=True)
-    print(f"\nOutput directory: {output_dir}")
-
-    profiles = parse_flow_profiles(base_flow_path)
-    print(f"\nFlow profiles found in {base_flow_path}:")
-    for profile_index, profile_name in profiles:
-        print(f"  {profile_index}: {profile_name}")
-
-    # ========================================================
-    # PHASE 1: build all batch folders, scenario geometries, plan files
-    # ========================================================
+    titles_by_batch_dir = {}
     total_created = 0
     total_skipped = 0
 
-    for batch_idx, batch in enumerate(batches):
-        batch_name = f"Batch{batch_idx + 1}"
+    for batch_idx, batch in enumerate(batches, start=1):
+        if _stop_requested(stop_file):
+            raise StopRequested()
+
+        batch_name = f"Batch{batch_idx}"
         batch_dir = os.path.join(output_dir, batch_name)
 
-        print(f"\n{'='*60}")
-        print(f"Setting up {batch_name} with {len(batch)} reaches.")
+        print(f"\n{'=' * 60}")
+        print(f"Setting up {batch_name} with {len(batch)} reach(es).")
 
-        dest_prj, dest_geom, dest_flow, dest_plan = setup_batch_folder(
-            batch_dir, prj_path, base_geom_path, base_flow_path, base_plan_path
+        dest_prj, dest_geom, _dest_flow, dest_plan = setup_batch_folder(
+            batch_dir, project.prj, project.geom, project.flow, project.plan
         )
-
         prj_base = os.path.splitext(os.path.basename(dest_prj))[0]
-        geom_ext = os.path.splitext(dest_geom)[1]
 
-        def _read_geom_title(geom_path):
-            try:
-                with open(geom_path, 'r', newline='') as f:
-                    for line in f:
-                        if line.startswith('Geom Title='):
-                            return line.strip().split('=', 1)[1].strip()
-            except Exception:
-                pass
-            return None
-
-        # Compute the full set of scenario titles THIS batch's HECSPECS
-        # should produce, using the exact same construction as the
-        # creation loop below -- before creating anything, so we can
-        # check for unexpected leftover geometry files first.
-        expected_titles = set()
-        base_geom_title = _read_geom_title(dest_geom)
-        if base_geom_title:
-            expected_titles.add(base_geom_title)
+        # Every scenario title this batch should contain, worked out
+        # before creating anything so leftovers from a different run can
+        # be caught first.
+        batch_titles = []
         for reach in batch:
             for sed_depth, n_value in itertools.product(reach['sed_depths'], reach['n_values']):
-                title = f"{reach['creek_name']}_{reach['mg_reach_name']}_sed{sed_depth}ft_n{n_value}"
-                expected_titles.add(title.replace(' ', '_'))
-
-        unexpected_titles = find_unexpected_scenario_titles(batch_dir, prj_base, expected_titles)
-        if unexpected_titles:
-            print(f"\nERROR: {batch_name} contains {len(unexpected_titles)} geometry file(s) "
-                  f"that don't match any scenario the current HECSPECS would produce -- "
-                  f"likely leftover from a different or earlier run reusing this folder:")
-            for title in unexpected_titles:
-                print(f"    - {title}")
-            raise ValueError(
-                f"{batch_name}: unexpected leftover geometry files found. Clear out "
-                f"{batch_dir} (or move it aside) before running this HECSPECS file, "
-                f"or these unrelated scenarios will keep consuming geometry/plan file "
-                f"numbers in every future run against this folder."
-            )
-
-        existing_titles = get_existing_scenario_titles(batch_dir, prj_base)
-        print(f"  Found {len(existing_titles)} existing scenario geometry files.")
-
-        for reach in batch:
-            creek_name = reach['creek_name']
-            mg_reach_name = reach['mg_reach_name']
-            ds_station = reach['ds_station']
-            us_station = reach['us_station']
-            n_values = reach['n_values']
-            sed_depths = reach['sed_depths']
-
-            print(f"\n  Processing reach: {mg_reach_name}")
-            print(f"    DS station: {ds_station}  US station: {us_station}")
-
-            reach_created = 0
-            reach_skipped = 0
-
-            for sed_depth, n_value in itertools.product(sed_depths, n_values):
-                scenario_title = f"{creek_name}_{mg_reach_name}_sed{sed_depth}ft_n{n_value}"
-                scenario_title = scenario_title.replace(' ', '_')
-                scenario_metadata[scenario_title] = {
-                    'reach_order': reach_order[mg_reach_name],
-                    'reach': mg_reach_name,
+                title = scenario_title(reach['creek_name'], reach['mg_reach_name'], sed_depth, n_value)
+                batch_titles.append(title)
+                scenario_metadata[title] = {
+                    'reach_order': reach_order[reach['mg_reach_name']],
+                    'reach': reach['mg_reach_name'],
                     'sed_depth': sed_depth,
                     'n_value': n_value,
                     'top_of_bank': reach['top_of_bank'],
                     'rep_xs_station': reach['rep_xs_station'],
                 }
+        titles_by_batch_dir[batch_dir] = set(batch_titles)
 
-                if scenario_title in existing_titles:
-                    print(f"    SKIP (already exists): {scenario_title}")
+        allowed_titles = set(batch_titles)
+        base_geom_title = read_key(dest_geom, 'Geom Title=')
+        if base_geom_title:
+            allowed_titles.add(base_geom_title)
+
+        unexpected = find_unexpected_scenario_titles(batch_dir, prj_base, allowed_titles)
+        if unexpected:
+            print(f"\n{batch_name} contains {len(unexpected)} geometry file(s) that don't match "
+                  f"this HECSPECS file -- most likely left over from an earlier run with "
+                  f"different inputs:")
+            for title in unexpected:
+                print(f"    - {title}")
+            raise ValueError(
+                f"{batch_dir} already contains scenarios from a different run. Choose a new, "
+                f"empty output folder (or move the old Batch folders somewhere else) and run again."
+            )
+
+        existing_geoms = get_existing_geometry_titles(batch_dir, prj_base)
+        existing_plans = {title: ext for ext, title in get_scenario_plans(batch_dir, prj_base)}
+
+        for reach in batch:
+            if _stop_requested(stop_file):
+                raise StopRequested()
+
+            print(f"\n  Reach: {reach['mg_reach_name']}  "
+                  f"(DS station {reach['ds_station']} to US station {reach['us_station']})")
+            reach_created = 0
+            reach_skipped = 0
+
+            for sed_depth, n_value in itertools.product(reach['sed_depths'], reach['n_values']):
+                title = scenario_title(reach['creek_name'], reach['mg_reach_name'], sed_depth, n_value)
+
+                if title in existing_plans:
+                    print(f"    Already built, reusing: {title}")
                     reach_skipped += 1
                     continue
 
-                print(f"    Creating: {scenario_title}")
+                print(f"    Creating: {title}")
+                if title in existing_geoms:
+                    # Geometry was written by an interrupted earlier run but
+                    # its plan never was -- finish the job instead of skipping.
+                    geom_ext = existing_geoms[title]
+                    print(f"    Geometry already exists ({geom_ext}); creating its missing plan.")
+                else:
+                    geom_ext = register_geometry_in_prj(dest_prj)
+                    modified = modify_geometry_scenario(
+                        base_geom_path=dest_geom,
+                        out_path=os.path.join(batch_dir, f"{prj_base}.{geom_ext}"),
+                        ds_station=reach['ds_station'],
+                        us_station=reach['us_station'],
+                        sed_depth=sed_depth,
+                        n_value=n_value,
+                        title=title,
+                    )
+                    if modified == 0:
+                        print(f"    WARNING: no cross sections fall between station "
+                              f"{reach['ds_station']} and {reach['us_station']}. This scenario "
+                              f"will be identical to the base model -- check DS_STATION/US_STATION.")
+                    existing_geoms[title] = geom_ext
 
-                new_geom_ext = register_geometry_in_prj(dest_prj, geom_ext)
-                scenario_geom_path = os.path.join(batch_dir, f"{prj_base}.{new_geom_ext}")
-                modify_geometry_scenario(
-                    base_geom_path=dest_geom,
-                    out_path=scenario_geom_path,
-                    ds_station=ds_station,
-                    us_station=us_station,
-                    sed_depth=sed_depth,
-                    n_value=n_value
-                )
-                set_geom_title(scenario_geom_path, scenario_title)
-
-                new_plan_ext = register_plan_in_prj(dest_prj)
-                scenario_plan_path = os.path.join(batch_dir, f"{prj_base}.{new_plan_ext}")
+                plan_ext = register_plan_in_prj(dest_prj)
                 create_plan_file(
                     base_plan_path=dest_plan,
-                    out_plan_path=scenario_plan_path,
-                    plan_title=scenario_title,
-                    geom_ext=new_geom_ext
+                    out_plan_path=os.path.join(batch_dir, f"{prj_base}.{plan_ext}"),
+                    plan_title=title,
+                    geom_ext=geom_ext,
                 )
-
+                existing_plans[title] = plan_ext
                 reach_created += 1
-                existing_titles.add(scenario_title)
 
-            print(f"    Reach complete: {reach_created} created, {reach_skipped} skipped.")
+            print(f"    Reach complete: {reach_created} created, {reach_skipped} reused.")
             total_created += reach_created
             total_skipped += reach_skipped
 
-    print(f"\nAll batches complete.")
-    print(f"Total scenarios created: {total_created}")
-    print(f"Total scenarios skipped: {total_skipped}")
+    print(f"\nScenario files ready: {total_created} created, {total_skipped} reused.")
+    return scenario_metadata, titles_by_batch_dir
 
-    # ========================================================
-    # PHASE 2: compute + extract, minimal COM surface
-    #
-    # Plan_SetCurrent, PlanOutput_SetCurrent, Geometry_GetNodes, and
-    # Output_NodeOutput have all been removed. The only COM calls left
-    # are Project_Open and Compute_CurrentPlan.
-    #
-    # Which plan gets computed is controlled entirely by our own
-    # set_current_plan_in_prj() (a plain text-file edit, no COM) writing
-    # the Current Plan= line, followed by a FRESH Project_Open every
-    # single plan -- not once per batch. This forces HEC-RAS to actually
-    # re-read the .prj from disk before each compute, rather than
-    # relying on Plan_SetCurrent to update in-memory state that may not
-    # actually be taking effect.
-    # ========================================================
-    RC = win32com.client.Dispatch(config.RAS_COM_PROGID)
-    print("\nCOM object created. Beginning run phase.")
 
-    runs_completed = 0
-    all_results_by_profile = {profile_name: [] for _, profile_name in profiles}
-    failed_extractions = []
+def run(run_name, project_folder, hecspecs_path, output_dir=None, stop_file=None):
+    started = time.time()
+    output_dir = output_dir or project_folder
+
+    print("=" * 60)
+    print(f"  HEC-AUTOMATE run: {run_name}")
+    print("=" * 60)
+
+    project = detect_project_files(project_folder)
+    print(f"\nProject : {project.prj}")
+    print(f"Plan    : {os.path.basename(project.plan)}")
+    print(f"Geometry: {os.path.basename(project.geom)}")
+    print(f"Flow    : {os.path.basename(project.flow)}")
+    if len(project.river_reaches) > 1:
+        print(f"\nWARNING: the geometry contains {len(project.river_reaches)} river/reaches "
+              f"({'; '.join(project.river_reaches)}). Results are extracted ONLY for the first "
+              f"one: {project.river_reaches[0]}.")
+
+    reach_specs = load_reach_specs(hecspecs_path)
+    print(f"\nHECSPECS: {hecspecs_path}")
+    print(f"  {len(reach_specs)} reach(es) found")
+
+    available_slots, highest_base = calc_available_slots(project.geom, project.plan)
+    batches = make_batches(reach_specs, available_slots)
+    print(f"\nScenarios per batch can use file numbers {highest_base + 1}-{settings.MAX_FILE_NUMBER} "
+          f"({available_slots} slots).")
+    print(f"Total batches: {len(batches)}")
+    for i, batch in enumerate(batches, start=1):
+        names = ", ".join(r['mg_reach_name'] for r in batch)
+        count = sum(len(r['sed_depths']) * len(r['n_values']) for r in batch)
+        print(f"  Batch {i}: {names} ({count} scenarios)")
+
+    profiles = parse_flow_profiles(project.flow)
+    print(f"\nFlow profiles in {os.path.basename(project.flow)}:")
+    for profile_index, profile_name in profiles:
+        print(f"  {profile_index}: {profile_name}")
+
+    os.makedirs(output_dir, exist_ok=True)
+    print(f"\nOutput folder: {output_dir}")
+
+    # ---------------- PHASE 1: build files ----------------
+    scenario_metadata, titles_by_batch_dir = build_scenarios(
+        batches, project, output_dir, stop_file
+    )
+
+    # Work list for phase 2: only this run's scenario plans, once each.
+    work = []
+    for batch_dir, expected_titles in titles_by_batch_dir.items():
+        dest_prj = os.path.join(batch_dir, os.path.basename(project.prj))
+        prj_base = os.path.splitext(os.path.basename(dest_prj))[0]
+        seen = set()
+        for plan_ext, plan_title in get_scenario_plans(batch_dir, prj_base):
+            if plan_title not in expected_titles:
+                continue  # base plan, or a plan not in this HECSPECS
+            if plan_title in seen:
+                print(f"  NOTE: duplicate plan {plan_ext} for '{plan_title}' ignored.")
+                continue
+            seen.add(plan_title)
+            work.append((batch_dir, dest_prj, plan_ext, plan_title))
+
+    # ---------------- PHASE 2: compute + extract ----------------
+    # Which plan HEC-RAS computes is controlled by writing "Current Plan="
+    # into the .prj and re-opening the project for every plan, which
+    # forces HEC-RAS to re-read it from disk.
+    print(f"\n{'=' * 60}")
+    print(f"Starting HEC-RAS to compute {len(work)} plan(s). This is the slow part.")
 
     try:
-        for batch_idx, batch in enumerate(batches):
-            batch_name = f"Batch{batch_idx + 1}"
-            batch_dir = os.path.join(output_dir, batch_name)
-            dest_prj = os.path.join(batch_dir, os.path.basename(prj_path))
-            prj_base = os.path.splitext(os.path.basename(dest_prj))[0]
-
-            scenario_plans = get_scenario_plans(batch_dir, prj_base)
-            print(f"\n{'='*60}")
-            print(f"Batch {batch_idx + 1}: {dest_prj}")
-            print(f"  Found {len(scenario_plans)} scenario plans.")
-
-            filtered_plans = filter_scenario_plans(scenario_plans, batch)
-            print(f"  {len(filtered_plans)} scenario plans to run.")
-
-            print(f"\n  -- Computing and extracting each plan (minimal COM surface) --")
-
-            for plan_ext, plan_title, matched_reach in filtered_plans:
-                if config.MAX_RUNS is not None and runs_completed >= config.MAX_RUNS:
-                    print(f"\nMAX_RUNS limit of {config.MAX_RUNS} reached. Stopping.")
-                    raise StopIteration
-
-                print(f"    Computing: {plan_title} ({plan_ext})")
-
-                # Write Current Plan= directly to the .prj -- no COM call.
-                set_current_plan_in_prj(dest_prj, plan_ext)
-
-                # Fresh reload, every single plan. This is the actual
-                # test: does forcing HEC-RAS to re-read the .prj from
-                # disk (instead of relying on Plan_SetCurrent, now
-                # removed) make it pick up the plan we just wrote?
-                RC.Project_Open(dest_prj)
-
-                RC.Compute_HideComputationWindow()
-                compute_result = RC.Compute_CurrentPlan(0, None, True)
-                print(f"      Compute result: {compute_result}")
-                runs_completed += 1
-
-                print(f"    Extracting: {plan_title} ({plan_ext})")
-                for profile_index, profile_name in profiles:
-                    try:
-                        rows = extract_and_write_scenario_table(
-                            RC, config.RIVER_ID, config.REACH_ID, plan_title, batch_dir,
-                            profile_index, profile_name
-                        )
-
-                        meta = scenario_metadata.get(plan_title, {})
-                        for row in rows:
-                            row['REACH'] = meta.get('reach', matched_reach)
-                            row['SED_DEPTH'] = meta.get('sed_depth')
-                            row['N_VALUE'] = meta.get('n_value')
-                            row['TOP_OF_BANK'] = meta.get('top_of_bank')
-                            row['REP_XS_STATION'] = meta.get('rep_xs_station')
-                            row['_reach_order'] = meta.get('reach_order', 0)
-                            all_results_by_profile[profile_name].append(row)
-
-                    except Exception as e:
-                        print(f"      EXTRACTION FAILED for {plan_title} ({plan_ext}), "
-                              f"profile '{profile_name}': {e}")
-                        print(f"      Skipping this plan/profile, continuing with the rest of the run.")
-                        failed_extractions.append(f"{plan_title} [{profile_name}]")
-                        continue
-
-    except StopIteration:
-        print(f"\nMAX_RUNS limit reached after {runs_completed} runs.")
+        import win32com.client  # imported here so file-building works without HEC-RAS
+        RC = win32com.client.Dispatch(settings.RAS_COM_PROGID)
     except Exception as e:
-        print(f"\nERROR: {e}")
+        raise RuntimeError(
+            f"Could not start HEC-RAS ({settings.RAS_COM_PROGID}). Make sure HEC-RAS 6.x is "
+            f"installed on this computer and has been opened at least once. Details: {e}"
+        )
+
+    results_by_profile = {name: [] for _, name in profiles}
+    failures = []
+    computed = 0
+    stopped = False
+    fatal_error = None
+    plan_times = []
+
+    try:
+        for i, (batch_dir, dest_prj, plan_ext, plan_title) in enumerate(work, start=1):
+            if _stop_requested(stop_file):
+                stopped = True
+                print("\nStop requested -- not starting any more plans.")
+                break
+
+            eta = ""
+            if plan_times:
+                remaining = (sum(plan_times) / len(plan_times)) * (len(work) - i + 1)
+                eta = f"  (about {remaining / 60:.0f} min remaining)"
+            print(f"\n[{i}/{len(work)}] Computing {plan_title} ({plan_ext}){eta}")
+            t0 = time.time()
+
+            set_current_plan_in_prj(dest_prj, plan_ext)
+            RC.Project_Open(dest_prj)
+            RC.Compute_HideComputationWindow()
+            success, messages = _interpret_compute_result(RC.Compute_CurrentPlan(0, None, True))
+
+            if not success:
+                print("    HEC-RAS reported that this compute FAILED. Messages from HEC-RAS:")
+                for m in messages or ["(HEC-RAS returned no messages)"]:
+                    print(f"      {m}")
+                failures.append(f"{plan_title} -- compute failed")
+                plan_times.append(time.time() - t0)
+                continue
+            computed += 1
+
+            meta = scenario_metadata[plan_title]
+            for profile_index, profile_name in profiles:
+                try:
+                    rows = extract_and_write_scenario_table(
+                        RC, settings.RIVER_ID, settings.REACH_ID, plan_title, batch_dir,
+                        profile_index, profile_name
+                    )
+                except Exception as e:
+                    print(f"    EXTRACTION FAILED for profile '{profile_name}': {e}")
+                    failures.append(f"{plan_title} [{profile_name}] -- extraction failed")
+                    continue
+                if not rows:
+                    failures.append(f"{plan_title} [{profile_name}] -- no results")
+                for row in rows:
+                    row['REACH'] = meta['reach']
+                    row['SED_DEPTH'] = meta['sed_depth']
+                    row['N_VALUE'] = meta['n_value']
+                    row['TOP_OF_BANK'] = meta['top_of_bank']
+                    row['REP_XS_STATION'] = meta['rep_xs_station']
+                    row['_reach_order'] = meta['reach_order']
+                    results_by_profile[profile_name].append(row)
+
+            plan_times.append(time.time() - t0)
+            print(f"    Done in {plan_times[-1]:.0f} s")
+
+    except Exception as e:
+        fatal_error = e
+        print(f"\nERROR while running HEC-RAS: {e}")
+        print("Results computed so far will still be saved.")
     finally:
-        RC.QuitRAS()
-        print("\nHEC-RAS closed.")
+        try:
+            RC.QuitRAS()
+            print("\nHEC-RAS closed.")
+        except Exception:
+            print("\nNOTE: HEC-RAS could not be closed automatically. If 'Ras.exe' is still "
+                  "running in Task Manager, end it before the next run.")
 
-    print(f"\nAll done. Total plans computed: {runs_completed}")
-    if failed_extractions:
-        print(f"WARNING: {len(failed_extractions)} plan(s) failed extraction and are missing from results:")
-        for title in failed_extractions:
-            print(f"    - {title}")
-
-    for profile_index, profile_name in profiles:
-        results = all_results_by_profile[profile_name]
-        if not results:
+    # ---------------- Write combined results ----------------
+    print(f"\n{'=' * 60}")
+    id_cols = ['REACH', 'SED_DEPTH', 'N_VALUE', 'TOP_OF_BANK', 'REP_XS_STATION']
+    fieldnames = id_cols + [c for c in FIELDNAMES if c not in id_cols]
+    written = []
+    safe_run_name = sanitize_for_filename(run_name)
+    for _profile_index, profile_name in profiles:
+        rows = results_by_profile[profile_name]
+        if not rows:
             continue
+        rows.sort(key=lambda r: (r['_reach_order'], r['SED_DEPTH'], r['N_VALUE']))
+        path = os.path.join(
+            output_dir, f"{sanitize_for_filename(profile_name)}_{safe_run_name}_ALL_RESULTS.csv"
+        )
+        written.append(_write_results_csv(path, fieldnames, rows))
 
-        results.sort(key=lambda r: (r['_reach_order'], r['SED_DEPTH'], r['N_VALUE']))
+    print(f"Plans computed: {computed} of {len(work)}")
+    print(f"Elapsed time: {(time.time() - started) / 60:.1f} min")
+    if written:
+        print("\nResults files:")
+        for path in written:
+            print(f"    {path}")
+    else:
+        print("\nNo results were produced.")
+    if failures:
+        print(f"\nWARNING: {len(failures)} item(s) are missing from the results:")
+        for item in failures:
+            print(f"    - {item}")
 
-        id_cols = ['REACH', 'SED_DEPTH', 'N_VALUE', 'TOP_OF_BANK', 'REP_XS_STATION']
-        other_cols = [k for k in results[0].keys() if k not in id_cols and k != '_reach_order']
-        combined_fieldnames = id_cols + other_cols
+    if fatal_error is not None:
+        return EXIT_ERROR
+    if stopped:
+        return EXIT_STOPPED
+    return EXIT_ERROR if failures or not written else EXIT_OK
 
-        combined_filename = f"{sanitize_for_filename(profile_name)}_{run_name}_ALL_RESULTS.csv"
-        combined_path = os.path.join(output_dir, combined_filename)
-        with open(combined_path, 'w', newline='') as f:
-            writer = csv.DictWriter(f, fieldnames=combined_fieldnames, extrasaction='ignore')
-            writer.writeheader()
-            writer.writerows(results)
 
-        print(f"Combined results for '{profile_name}' written to: {combined_path}")
+def _ensure_stdout():
+    """
+    Make print() reach the GUI immediately. A packaged (windowed) exe
+    may start with no sys.stdout at all, and when stdout is a pipe Python
+    buffers it -- which showed up as long pauses in the GUI log.
+    """
+    if sys.stdout is None:
+        try:
+            import ctypes
+            import msvcrt
+            get_std_handle = ctypes.windll.kernel32.GetStdHandle
+            get_std_handle.restype = ctypes.c_void_p
+            handle = get_std_handle(-11)  # STD_OUTPUT_HANDLE
+            if handle and handle != ctypes.c_void_p(-1).value:
+                fd = msvcrt.open_osfhandle(handle, os.O_WRONLY)
+                sys.stdout = open(fd, "w", encoding="utf-8", errors="replace", buffering=1)
+        except Exception:
+            pass
+        if sys.stdout is None:
+            sys.stdout = open(os.devnull, "w")
+    else:
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        except Exception:
+            pass
+    sys.stderr = sys.stdout
 
-    # Archiving removed for now (1.0 cleanup item -- input CSVs are left
-    # in place as-is after a run, not moved or reset to a blank template).
-    print(f"\nRun complete. Input files left as-is (archiving disabled).")
 
-    if not skip_confirm:
-        input("\nPress Enter to close this window.")
+def cli_main(argv):
+    _ensure_stdout()
+    parser = argparse.ArgumentParser(description="HEC-AUTOMATE pipeline")
+    parser.add_argument("--run-name", required=True)
+    parser.add_argument("--project-folder", required=True)
+    parser.add_argument("--hecspecs", required=True)
+    parser.add_argument("--output", default="")
+    parser.add_argument("--stop-file", default="")
+    args = parser.parse_args(argv)
+
+    try:
+        return run(
+            run_name=args.run_name,
+            project_folder=args.project_folder,
+            hecspecs_path=args.hecspecs,
+            output_dir=args.output or None,
+            stop_file=args.stop_file or None,
+        )
+    except StopRequested:
+        print("\nRun stopped by user before HEC-RAS computing began.")
+        return EXIT_STOPPED
+    except (ValueError, RuntimeError, OSError) as e:
+        print(f"\nERROR: {e}")
+        return EXIT_ERROR
+    except Exception:
+        print("\nUNEXPECTED ERROR -- please send this log to the tool's maintainer:")
+        traceback.print_exc(file=sys.stdout)
+        return EXIT_ERROR
+    finally:
+        sys.stdout.flush()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        run_name_arg = sys.argv[1]
-        destination_arg = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None
-        main(run_name=run_name_arg, skip_confirm=True, destination=destination_arg)
-    else:
-        main()
+    sys.exit(cli_main(sys.argv[1:]))

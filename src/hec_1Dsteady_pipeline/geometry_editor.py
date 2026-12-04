@@ -1,13 +1,43 @@
 import re
 
+from hec_1Dsteady_pipeline.project_files import HEC_ENCODING
 
-def modify_geometry_scenario(base_geom_path, out_path, ds_station, us_station, sed_depth, n_value):
-    with open(base_geom_path, 'r') as f:
+# Lines that mark the end of a #Mann= data block.
+_MANN_BLOCK_END_PREFIXES = (
+    '#', 'Bank Sta', 'Levee', 'XS Rating', 'XS HTab',
+    'Exp/Cntr', 'Sediment', 'Permanent', 'BEGIN', 'END',
+    'Node', 'BR ', 'BC ', 'WSPro', 'Blocked', 'Pier', 'Type RM'
+)
+
+
+def modify_geometry_scenario(base_geom_path, out_path, ds_station, us_station,
+                             sed_depth, n_value, title):
+    """
+    Writes a copy of base_geom_path to out_path where every plain cross
+    section with ds_station <= river station <= us_station gets:
+      - every Manning's n value set to n_value
+      - a sediment elevation of (thalweg + sed_depth)
+    and the geometry title set to title.
+
+    Returns the number of cross sections modified.
+
+    Note on line endings: the file is read in text mode, so every line
+    ending is a plain '\n' in memory and is written back as '\r\n'
+    (what HEC-RAS expects). Lines inserted here must therefore NOT carry
+    their own '\r\n' -- doing so produced '\r\r\n' plus a stray blank
+    line in earlier versions.
+    """
+    with open(base_geom_path, 'r', encoding=HEC_ENCODING) as f:
         content = f.read()
 
     TYPE_RM = 'Type RM Length L Ch R ='
     parts = content.split(TYPE_RM)
-    out_parts = [parts[0]]
+
+    header = re.sub(
+        r'^Geom Title=.*$', lambda _m: f'Geom Title={title}', parts[0], count=1, flags=re.M
+    )
+    out_parts = [header]
+    modified_count = 0
 
     for block in parts[1:]:
         lines = block.split('\n')
@@ -19,18 +49,18 @@ def modify_geometry_scenario(base_geom_path, out_path, ds_station, us_station, s
             rs_str = re.sub(r'[^\d.\-]', '', fields[1].strip())
             rs = float(rs_str)
             is_structure = node_type != 1
-
         except (IndexError, ValueError):
-            out_parts.append(TYPE_RM + block)
+            out_parts.append(block)
             continue
 
         in_reach = ds_station <= rs <= us_station
 
         if is_structure or not in_reach:
-            out_parts.append(TYPE_RM + block)
+            out_parts.append(block)
             continue
 
-        block_lines = block.split('\n')
+        modified_count += 1
+        block_lines = lines
         out_block_lines = []
 
         sta_elev_values = []
@@ -72,7 +102,7 @@ def modify_geometry_scenario(base_geom_path, out_path, ds_station, us_station, s
                 j += 1
                 continue
 
-            if current.startswith('#Mann=') and in_reach:
+            if current.startswith('#Mann='):
                 try:
                     after_eq = current.split('=')[1]
                     n_count = int(after_eq.split(',')[0].strip())
@@ -90,11 +120,7 @@ def modify_geometry_scenario(base_geom_path, out_path, ds_station, us_station, s
                     mann_line = block_lines[j]
                     mann_stripped = mann_line.strip()
 
-                    if mann_stripped and any(mann_stripped.startswith(k) for k in [
-                        '#', 'Bank Sta', 'Levee', 'XS Rating', 'XS HTab',
-                        'Exp/Cntr', 'Sediment', 'Permanent', 'BEGIN', 'END',
-                        'Node', 'BR ', 'BC ', 'WSPro', 'Blocked', 'Pier', 'Type RM'
-                    ]):
+                    if mann_stripped and mann_stripped.startswith(_MANN_BLOCK_END_PREFIXES):
                         break
 
                     if not mann_stripped:
@@ -134,9 +160,9 @@ def modify_geometry_scenario(base_geom_path, out_path, ds_station, us_station, s
                 if sta_elev_values:
                     thalweg = min(sta_elev_values)
                     abs_sed_elev = round(thalweg + sed_depth, 4)
-                    out_block_lines.append(
-                        f'Sediment Elevation={abs_sed_elev}\r\n'
-                    )
+                    out_block_lines.append(f'Sediment Elevation={abs_sed_elev}')
+                else:
+                    out_block_lines.append(current)
                 j += 1
                 continue
 
@@ -153,27 +179,13 @@ def modify_geometry_scenario(base_geom_path, out_path, ds_station, us_station, s
                 abs_sed_elev = round(thalweg + sed_depth, 4)
                 out_block_lines.insert(
                     bank_sta_line_idx + 1,
-                    f'Sediment Elevation={abs_sed_elev}\r\n'
+                    f'Sediment Elevation={abs_sed_elev}'
                 )
 
-        out_parts.append(TYPE_RM + '\n'.join(out_block_lines))
+        out_parts.append('\n'.join(out_block_lines))
 
-    with open(out_path, 'w') as f:
-        f.write('\n'.join(out_parts) if len(out_parts) > 1 else out_parts[0])
+    with open(out_path, 'w', encoding=HEC_ENCODING) as f:
+        f.write(TYPE_RM.join(out_parts))
 
-    print(f"    Scenario geometry written to: {out_path}")
-
-
-def set_geom_title(geom_path, title):
-    with open(geom_path, 'r') as f:
-        lines = f.readlines()
-
-    for idx, line in enumerate(lines):
-        if line.startswith('Geom Title='):
-            lines[idx] = f'Geom Title={title}\r\n'
-            break
-
-    with open(geom_path, 'w') as f:
-        f.writelines(lines)
-
-    print(f"    Geom Title set to: {title}")
+    print(f"    Scenario geometry written to: {out_path} ({modified_count} cross sections modified)")
+    return modified_count
