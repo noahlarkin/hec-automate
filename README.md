@@ -34,7 +34,7 @@ To run from source or build the exe:
 - Python 3.11 or 3.12 
 - Packages in `requirements.txt` (`pywin32`, and `pyinstaller` for building)
 
-It is recommended not to use HEC-RAS or heavy programs like Civil 3D or ArcMap while a run is going. Close HEC-RAS before starting a run. Run from a project copy on the local C: drive when possible. The tool reads and rewrites many small files, which is much slower on a network drive, especially over VPN.
+It is recommended not to use HEC-RAS or heavy programs like Civil 3D or ArcMap while a run is going. Close HEC-RAS before starting a run. The tool reads and rewrites many small files, which is much slower on a network drive, especially over VPN.
 
 ---------------
 
